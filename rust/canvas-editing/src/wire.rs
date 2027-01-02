@@ -256,10 +256,50 @@ pub fn command(input: &[u8]) -> Option<Command> {
 
 struct Writer(Vec<u64>);
 
-impl Writer {
+impl Write for Writer {
     fn word(&mut self, value: u64) {
         self.0.push(value);
     }
+
+    fn numbers(&mut self, values: &[f64]) {
+        self.0.extend(values.iter().map(|value| value.to_bits()));
+    }
+
+    fn string(&mut self, string: &str) {
+        self.word(string.len() as u64);
+        for chunk in string.as_bytes().chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.word(u64::from_ne_bytes(word));
+        }
+    }
+}
+
+// Pack the potentially unbounded tail directly into Loom's retained allocation.
+struct Packed(Vec<u8>);
+
+impl Write for Packed {
+    fn word(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_ne_bytes());
+    }
+
+    fn numbers(&mut self, values: &[f64]) {
+        for value in values {
+            self.number(*value);
+        }
+    }
+
+    fn string(&mut self, string: &str) {
+        self.word(string.len() as u64);
+        self.0.extend_from_slice(string.as_bytes());
+        self.0.resize(self.0.len().next_multiple_of(8), 0);
+    }
+}
+
+trait Write {
+    fn word(&mut self, value: u64);
+    fn numbers(&mut self, values: &[f64]);
+    fn string(&mut self, string: &str);
 
     fn id(&mut self, value: i64) {
         self.word(value.cast_unsigned());
@@ -271,10 +311,6 @@ impl Writer {
 
     fn number(&mut self, value: f64) {
         self.word(value.to_bits());
-    }
-
-    fn numbers(&mut self, values: &[f64]) {
-        self.0.extend(values.iter().map(|value| value.to_bits()));
     }
 
     fn color(&mut self, color: Color) {
@@ -289,15 +325,6 @@ impl Writer {
     fn look(&mut self, look: Look) {
         self.word(u64::from(look.style));
         self.optional_color(look.custom);
-    }
-
-    fn string(&mut self, string: &str) {
-        self.word(string.len() as u64);
-        for chunk in string.as_bytes().chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.word(u64::from_ne_bytes(word));
-        }
     }
 
     fn item(&mut self, item: &Item, with_string: bool) {
@@ -355,11 +382,13 @@ impl Writer {
             }
         }
     }
+}
 
+impl Writer {
     fn finish(mut self, output: &mut [u8]) -> bool {
         let total = self.0.len() as u64;
         self.0[0] = total;
-        let Some((words, _)) = output.split_at_mut_checked(self.0.len() * 8) else {
+        let Some((words, _)) = output.split_at_mut_checked(std::mem::size_of_val(self.0.as_slice())) else {
             let Some(first) = output.first_chunk_mut::<8>() else { return false };
             *first = total.to_ne_bytes();
             return true;
@@ -386,30 +415,96 @@ fn kind(content: &Content) -> u8 {
 }
 
 pub fn step(session: &mut Session, input: &[u8], output: &mut [u8]) -> bool {
-    if output.len() / 8 < STEP_WORDS + session.held() {
-        return false;
+    matches!(run::<false>(session, input, output), Some(Reply::Inline))
+}
+
+/// An owned reply is complete. Never repeat the command to resize the buffer.
+#[derive(Debug)]
+enum Reply {
+    Inline,
+    Owned(Vec<u8>),
+}
+
+/// Same prefix as step, followed by touches and entities (no nested length)
+/// for non-idle Typed and LIST_CHANGED. An included list supersedes the one-item delta.
+/// Overflow is [total words, owned byte handle]. Transfer ownership exactly once.
+pub fn step_with_snapshot(
+    session: &mut Session,
+    input: &[u8],
+    output: &mut [u8],
+    retain: impl FnOnce(Vec<u8>) -> Option<u64>,
+) -> bool {
+    match run::<true>(session, input, output) {
+        None => false,
+        Some(Reply::Inline) => true,
+        Some(Reply::Owned(bytes)) => {
+            let count = bytes.len() / 8;
+            let Some(id) = retain(bytes).filter(|&id| id != 0) else { return false };
+            output[..8].copy_from_slice(&(count as u64).to_ne_bytes());
+            output[8..16].copy_from_slice(&id.to_ne_bytes());
+            true
+        }
     }
-    let Some(command) = command(input) else { return false };
-    let outcome = session.step(command);
+}
+
+fn run<const SNAPSHOT: bool>(session: &mut Session, input: &[u8], output: &mut [u8]) -> Option<Reply> {
+    if output.len() / 8 < STEP_WORDS.checked_add(session.held())? {
+        return None;
+    }
+    let command = command(input)?;
+    let typed = matches!(command, Command::Typed { .. });
+    let mut outcome = session.step(command);
     if let (flag::POINT_ONLY, Some(StrokeEffect::Point([x, y]))) = (outcome.flags, outcome.stroke) {
         let words = [4, outcome.flags, x.to_bits(), y.to_bits()];
         for (word, value) in output.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *word = value.to_ne_bytes();
         }
-        return true;
+        return Some(Reply::Inline);
     }
-    let (full, page_end) = answer(session, &outcome);
+    // Check idle before suppressing the typed delta. The string can change with the same page.
     let idle = outcome.flags == 0
         && outcome.stroke.is_none()
         && outcome.ask.is_none()
         && outcome.changed.is_none()
         && outcome.released.is_empty();
+    let include = SNAPSHOT && (typed || outcome.flags & flag::LIST_CHANGED != 0) && !session.is_closed();
+    if include {
+        outcome.changed = None;
+    }
+    let (full, page_end) = answer(session, &outcome);
     let page = &full.0[2..page_end];
     if idle && session.sent_page == page {
-        return Writer(vec![0, flag::UNCHANGED]).finish(output);
+        return Writer(vec![0, flag::UNCHANGED]).finish(output).then_some(Reply::Inline);
     }
     session.sent_page = page.to_vec();
-    full.finish(output)
+    if include {
+        let editing = &session.editing;
+        let words = full.0.len().checked_add(2)?
+            .checked_add(editing.touches.len().checked_mul(2)?)?
+            .checked_add(editing.entities.len().checked_mul(15)?)?;
+        let mut packed = Packed(Vec::new());
+        packed.0.try_reserve_exact(words.checked_mul(8)?).ok()?;
+        for value in full.0 {
+            packed.word(value);
+        }
+        packed.word(editing.touches.len() as u64);
+        for touch in editing.touches.iter() {
+            packed.word(touch.number);
+            packed.word(u64::from(touch.action));
+        }
+        packed.word(editing.entities.len() as u64);
+        for item in editing.entities.iter() {
+            packed.item(item, true);
+        }
+        let count = packed.0.len() / 8;
+        packed.0[..8].copy_from_slice(&(count as u64).to_ne_bytes());
+        let Some(buffer) = output.get_mut(..packed.0.len()) else {
+            return Some(Reply::Owned(packed.0));
+        };
+        buffer.copy_from_slice(&packed.0);
+        return Some(Reply::Inline);
+    }
+    full.finish(output).then_some(Reply::Inline)
 }
 
 fn answer(session: &Session, outcome: &Outcome) -> (Writer, usize) {

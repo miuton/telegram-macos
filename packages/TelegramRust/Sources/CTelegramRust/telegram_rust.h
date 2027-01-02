@@ -333,7 +333,12 @@ TELEGRAM_RUST_RAW_FILL(telegram_canvas_strokes_arrow_head);
 TELEGRAM_RUST_RAW_FILL(telegram_canvas_strokes_marker_stamps);
 TELEGRAM_RUST_RAW_ANSWER(telegram_canvas_session_open);
 TELEGRAM_RUST_RAW_FILL(telegram_canvas_session_step);
-TELEGRAM_RUST_RAW_FILL(telegram_canvas_session_list);
+// A step longer than the fill buffer returns [word count, owned Loom bytes id].
+// Typed adapter for Swift's word array. The caller owns the id even on read failure.
+static inline bool telegram_canvas_read_words(uint64_t id, uint64_t *_Nonnull words, size_t count) {
+    return count >= 2 && count <= SIZE_MAX / sizeof(*words)
+        && loom_bridge_read(id, (uint8_t *)words, count * sizeof(*words)) && words[0] == count;
+}
 TELEGRAM_RUST_RAW_FILL(telegram_canvas_session_hit);
 uint32_t telegram_profile_text_pieces(uint64_t id, const void *_Nonnull input, size_t count, void *_Nonnull output, size_t length);
 uint32_t telegram_shared_links_ranges(uint64_t id, const void *_Nonnull input, size_t count, void *_Nonnull output, size_t length);

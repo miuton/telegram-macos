@@ -149,7 +149,9 @@ final class EditImageCanvasSession: LoomScreenLibrary {
         input.add(options.maximumStoryReactions)
         input.add(state.touches.count)
         for touch in state.touches {
-            input.words.append(keep(stroke: touch))
+            let number = nextNumber()
+            strokes[number] = touch
+            input.words.append(number)
             input.add(EditImageDrawTouch.Action.allCases.firstIndex(of: touch.action) ?? 0)
         }
         input.add(state.entities.count)
@@ -164,16 +166,10 @@ final class EditImageCanvasSession: LoomScreenLibrary {
         handle = telegram_canvas_session_open(0, input.words, input.words.count * 8).object ?? 0
     }
 
-    private func keep(stroke: EditImageDrawTouch) -> UInt64 {
-        numbers += 1
-        strokes[numbers] = stroke
-        return numbers
-    }
-
     private func keep(payload: EditImageCanvasEntity.Content) -> UInt64 {
-        numbers += 1
-        payloads[numbers] = payload
-        return numbers
+        let number = nextNumber()
+        payloads[number] = payload
+        return number
     }
 
     private func measured(_ entity: EditImageCanvasEntity) -> CGSize {
@@ -186,6 +182,14 @@ final class EditImageCanvasSession: LoomScreenLibrary {
         let input = [command.rawValue] + arguments.words
         var output = [UInt64](repeating: 0, count: 256 + strokes.count + payloads.count)
         guard telegram_canvas_session_step(handle, input, input.count * 8, &output, output.count * 8) == TELEGRAM_RUST_DONE else { return [] }
+        if output[0] > UInt64(output.count) {
+            let id = output[1]
+            guard id != 0 else { return [] }
+            defer { _ = loom_bridge_free(id) }
+            guard output[0] <= UInt64(Int.max / 8) else { return [] }
+            output = [UInt64](repeating: 0, count: Int(output[0]))
+            guard telegram_canvas_read_words(id, &output, output.count) else { return [] }
+        }
         var answer = EditImageCanvasAnswer(words: output)
         let flags = EditImageCanvasFlags(rawValue: answer.word())
         if flags.contains(.unchanged) { return flags }
@@ -217,9 +221,16 @@ final class EditImageCanvasSession: LoomScreenLibrary {
         }
         let released = answer.int()
         let listChanged = flags.contains(.listChanged) || command == .typed
-        if listChanged { list() }
-        for _ in 0 ..< released {
-            let number = answer.word()
+        let releases = answer.index ..< answer.index + released
+        if listChanged {
+            answer.index = releases.upperBound
+            let touches = answer.int()
+            let start = answer.index
+            answer.index += touches * 2
+            state.touches = stride(from: start, to: answer.index, by: 2).compactMap { strokes[output[$0]] }
+            state.entities = (0 ..< answer.int()).map { _ in answer.entity(withString: true, payloads: payloads, current: state.entity) }
+        }
+        for number in output[releases] {
             strokes[number] = nil
             payloads[number] = nil
         }
@@ -257,25 +268,6 @@ final class EditImageCanvasSession: LoomScreenLibrary {
         let touch = EditImageDrawTouch(action: EditImageDrawTouch.Action.allCases[action], point: point, canvasSize: canvasSize, color: color.platformColor, width: width)
         strokes[number] = touch
         return touch
-    }
-
-    func list() {
-        var output = [UInt64](repeating: 0, count: 256)
-        let none: [UInt64] = []
-        while telegram_canvas_session_list(handle, none, 0, &output, output.count * 8) == TELEGRAM_RUST_DONE {
-            guard output[0] <= UInt64(output.count) else {
-                output = [UInt64](repeating: 0, count: Int(output[0]))
-                continue
-            }
-            var answer = EditImageCanvasAnswer(words: output)
-            state.touches = (0 ..< answer.int()).compactMap { _ -> EditImageDrawTouch? in
-                let number = answer.word()
-                _ = answer.word()
-                return strokes[number]
-            }
-            state.entities = (0 ..< answer.int()).map { _ in answer.entity(withString: true, payloads: payloads, current: state.entity) }
-            return
-        }
     }
 
     func nextNumber() -> UInt64 {
@@ -637,15 +629,11 @@ final class EditImageCanvasSession: LoomScreenLibrary {
     }
 
     private func send(_ command: EditImageCanvasCommand, _ value: Int) {
-        var words = EditImageCanvasWords()
-        words.add(value)
-        send(command, words)
+        send(command, EditImageCanvasWords(words: [UInt64(value)]))
     }
 
     private func send(_ command: EditImageCanvasCommand, id: Int64) {
-        var words = EditImageCanvasWords()
-        words.add(id: id)
-        send(command, words)
+        send(command, EditImageCanvasWords(words: [UInt64(bitPattern: id)]))
     }
 
     func modeDraw(selecting tool: Int? = nil) {

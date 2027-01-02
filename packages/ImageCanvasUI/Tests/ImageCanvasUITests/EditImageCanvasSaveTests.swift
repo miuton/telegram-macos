@@ -77,28 +77,40 @@ final class EditImageCanvasSaveTests: XCTestCase {
         let session = try makeSession()
         let frame = session.canvas.contentFrame
         let middle = CGPoint(x: frame.midX, y: frame.midY)
-        func same(_ line: UInt = #line) {
-            let held = session.state.snapshot
-            session.list()
-            XCTAssertEqual(session.state.snapshot, held, line: line)
-        }
         drawDot(session)
-        same()
+        let dot = try XCTUnwrap(session.strokes.values.first)
+        func same(_ entities: [EditImageCanvasEntity], _ line: UInt = #line) {
+            XCTAssertEqual(session.state.snapshot, .init(touches: [dot], entities: entities), line: line)
+        }
+        XCTAssertEqual(dot.action, .draw)
+        same([])
         session.addShape(["kind": "bubble", "width": 40, "height": 30, "lineWidth": 0.3, "tailX": 0.25, "tailY": 60, "half": 30])
-        same()
+        var shape = try XCTUnwrap(session.state.selectedEntity)
+        guard case var .bubble(bubble) = shape.content else { return XCTFail("Expected bubble") }
+        XCTAssertEqual(bubble.tailPosition.x, 0.25)
+        same([shape])
         session.canvas.press(at: middle)
-        session.canvas.drag(to: CGPoint(x: middle.x + 7, y: middle.y + 5))
-        same()
+        session.canvas.drag(to: CGPoint(x: middle.x + 32, y: middle.y))
+        shape.position.x += 32 / session.state.page.scale
+        same([shape])
         session.canvas.release()
         session.send(.flipSelected)
-        same()
+        bubble.tailPosition.x = 0.75
+        shape.content = .bubble(bubble)
+        same([shape])
         session.perform(.list([.string("addText")]))
-        session.updateEditorText("Text")
-        same()
+        var text = try XCTUnwrap(session.state.selectedEntity)
+        guard case var .text(content) = text.content else { return XCTFail("Expected text") }
+        content.string = String(repeating: "Text🖌界", count: 300)
+        text.content = .text(content)
+        session.updateEditorText(content.string)
+        same([shape, text])
         session.finishTextEditing(commit: true)
-        same()
+        same([shape, text])
         session.send(.undo)
-        same()
+        same([shape])
+        session.send(.redo)
+        same([shape, text])
     }
 
     private func save(_ session: EditImageCanvasSession) {
